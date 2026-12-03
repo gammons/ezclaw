@@ -239,6 +239,23 @@ class TestMessageProcessor < Minitest::Test
     assert_equal "I've reached my tool call limit. Here's what I have so far.", result[:content]
   end
 
+  # Claude can spend the whole max_tokens budget reasoning and return no text
+  # (finish=length). Posting that to Slack fails with no_text, so the user saw
+  # a generic error instead of anything actionable.
+  def test_blank_answer_cut_off_by_length_returns_out_of_room_message
+    @llm.responses = [{ role: "assistant", content: "", tool_calls: nil, finish_reason: "length" }]
+    result = @processor.process(user_message: "big question")
+    assert_match(/ran out of room/i, result[:content])
+    assert_match(/finish=length/, @log_output.string)
+  end
+
+  def test_blank_answer_without_length_returns_generic_fallback
+    @llm.responses = [{ role: "assistant", content: "  ", tool_calls: nil, finish_reason: "stop" }]
+    result = @processor.process(user_message: "hi")
+    refute_empty result[:content].to_s.strip
+    refute_match(/ran out of room/i, result[:content])
+  end
+
   def test_cron_source_is_unattended
     @llm.responses = [{ role: "assistant", content: "brief", tool_calls: nil }]
     @processor.process(user_message: "go", source: "cron:heartbeat")

@@ -6,6 +6,11 @@ module Ezclaw
 
     TOOL_LIMIT_FALLBACK = "I've reached my tool call limit. Here's what I have so far."
 
+    OUT_OF_ROOM_FALLBACK = "I ran out of room before writing an answer — try a narrower " \
+                           "question or split it into smaller pieces."
+
+    EMPTY_ANSWER_FALLBACK = "I finished without producing an answer. Please try asking again."
+
     WRAP_UP_PROMPT = "You are out of tool calls for this request. Stop investigating " \
                      "and answer NOW with what you have: what you confirmed, what you " \
                      "could not confirm, and the most useful next step. Do not call any tools."
@@ -44,7 +49,7 @@ module Ezclaw
         if response[:tool_calls].nil? || response[:tool_calls].empty?
           @logger.info("llm", "Response: text")
           on_status&.call(nil)
-          return { role: "assistant", content: response[:content] }
+          return { role: "assistant", content: non_blank_answer(response) }
         end
 
         if iterations >= @max_tool_iterations
@@ -69,6 +74,17 @@ module Ezclaw
     end
 
     private
+
+    # Slack rejects blank text (no_text), so a final turn with no visible output
+    # must still say something useful.
+    def non_blank_answer(response)
+      content = response[:content]
+      return content unless content.to_s.strip.empty?
+
+      finish = response[:finish_reason]
+      @logger.warn("llm", "Blank final answer (finish=#{finish || 'unknown'}); sending fallback")
+      finish == "length" ? OUT_OF_ROOM_FALLBACK : EMPTY_ANSWER_FALLBACK
+    end
 
     # Fields an adapter doesn't report (nil) are omitted. in=/out= stay first
     # so existing log greps keep matching.
