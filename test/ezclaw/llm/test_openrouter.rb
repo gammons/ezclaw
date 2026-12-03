@@ -191,6 +191,79 @@ class TestOpenRouter < Minitest::Test
     assert_requested(:post, "https://openrouter.ai/api/v1/chat/completions", times: 1)
   end
 
+  OK_BODY = JSON.generate({ choices: [{ message: { role: "assistant", content: "ok" } }], usage: { prompt_tokens: 1, completion_tokens: 1 } })
+
+  # OpenRouter can answer 200 with only keep-alive whitespace when the
+  # upstream dies mid-generation. Faraday's JSON middleware parses that to nil,
+  # which used to crash parse_response with NoMethodError ('[]' for nil).
+  def test_blank_200_body_is_retried
+    stub_request(:post, "https://openrouter.ai/api/v1/chat/completions")
+      .to_return(status: 200, body: "\n\n   \n", headers: { "Content-Type" => "application/json" })
+      .then
+      .to_return(status: 200, body: OK_BODY, headers: { "Content-Type" => "application/json" })
+
+    result = @adapter.chat(messages: [{ role: "user", content: "test" }])
+    assert_equal "ok", result[:content]
+    assert_requested(:post, "https://openrouter.ai/api/v1/chat/completions", times: 2)
+  end
+
+  def test_null_message_raises_api_error_with_body_snippet
+    stub_request(:post, "https://openrouter.ai/api/v1/chat/completions")
+      .to_return(
+        status: 200,
+        body: JSON.generate({ id: "gen-x", choices: [{ message: nil, finish_reason: "error" }] }),
+        headers: { "Content-Type" => "application/json" }
+      )
+
+    err = assert_raises(Ezclaw::LLM::APIError) do
+      @adapter.chat(messages: [{ role: "user", content: "test" }])
+    end
+    assert err.transient?
+    assert_match(/gen-x/, err.message)
+    assert_requested(:post, "https://openrouter.ai/api/v1/chat/completions", times: 3)
+  end
+
+  # Upstream failures after the 200 header is sent arrive as an error object
+  # in the body instead of choices.
+  def test_error_object_in_200_body_is_retried
+    stub_request(:post, "https://openrouter.ai/api/v1/chat/completions")
+      .to_return(
+        status: 200,
+        body: JSON.generate({ error: { code: 502, message: "Provider returned error" } }),
+        headers: { "Content-Type" => "application/json" }
+      )
+      .then
+      .to_return(status: 200, body: OK_BODY, headers: { "Content-Type" => "application/json" })
+
+    result = @adapter.chat(messages: [{ role: "user", content: "test" }])
+    assert_equal "ok", result[:content]
+  end
+
+  # Reasoning shares max_tokens with the answer; without a cap Claude can spend
+  # the whole budget thinking and return finish=length with no text.
+  def test_reasoning_max_tokens_is_sent_when_configured
+    adapter = Ezclaw::LLM::OpenRouter.new(model: "anthropic/claude-sonnet-4", max_tokens: 16384, reasoning_max_tokens: 8192)
+    stub_request(:post, "https://openrouter.ai/api/v1/chat/completions")
+      .to_return(status: 200, body: OK_BODY, headers: { "Content-Type" => "application/json" })
+
+    adapter.chat(messages: [{ role: "user", content: "Hi" }])
+
+    assert_requested(:post, "https://openrouter.ai/api/v1/chat/completions") { |req|
+      JSON.parse(req.body)["reasoning"] == { "max_tokens" => 8192 }
+    }
+  end
+
+  def test_reasoning_is_omitted_by_default
+    stub_request(:post, "https://openrouter.ai/api/v1/chat/completions")
+      .to_return(status: 200, body: OK_BODY, headers: { "Content-Type" => "application/json" })
+
+    @adapter.chat(messages: [{ role: "user", content: "Hi" }])
+
+    assert_requested(:post, "https://openrouter.ai/api/v1/chat/completions") { |req|
+      !JSON.parse(req.body).key?("reasoning")
+    }
+  end
+
   def test_unattended_context_retries_aggressively
     stub_request(:post, "https://openrouter.ai/api/v1/chat/completions")
       .to_return(status: 529, body: "overloaded").times(5)

@@ -5,9 +5,11 @@ module Ezclaw
     class OpenRouter < Base
       BASE_URL = "https://openrouter.ai/api/v1/chat/completions"
 
-      def initialize(model:, max_tokens: 4096, api_key_env: "OPENROUTER_API_KEY", timeout_seconds: 120)
+      def initialize(model:, max_tokens: 4096, api_key_env: "OPENROUTER_API_KEY", timeout_seconds: 120,
+                     reasoning_max_tokens: nil)
         super(model: model, max_tokens: max_tokens)
         @api_key = ENV.fetch(api_key_env)
+        @reasoning_max_tokens = reasoning_max_tokens
         @conn = Faraday.new(url: BASE_URL) do |f|
           f.request :json
           f.response :json
@@ -47,6 +49,7 @@ module Ezclaw
           max_tokens: @max_tokens
         }
         body[:tools] = tools.map { |t| openai_tool(t) } if tools.any?
+        body[:reasoning] = { max_tokens: @reasoning_max_tokens } if @reasoning_max_tokens
         body
       end
 
@@ -146,10 +149,25 @@ module Ezclaw
         }
       end
 
+      # A 200 is not proof of an answer: OpenRouter can return keep-alive
+      # whitespace only (parsed to nil), an error object when the upstream fails
+      # after headers are sent, or a choice with a null message. All of these
+      # are retried as transient, and the message carries a body snippet so the
+      # next occurrence is diagnosable from logs.
       def parse_response(body)
-        msg = body.is_a?(String) ? JSON.parse(body) : body
-        first_choice = msg["choices"]&.first || {}
-        choice = first_choice.fetch("message", {})
+        msg = body.is_a?(String) ? (JSON.parse(body) rescue nil) : body
+        unless msg.is_a?(Hash)
+          raise APIError.new("Malformed 200 response: #{snippet(body)}", transient: true)
+        end
+        if msg["error"]
+          raise APIError.new("Error in 200 response: #{snippet(msg)}", transient: true)
+        end
+
+        first_choice = msg["choices"]&.first
+        choice = first_choice.is_a?(Hash) ? first_choice["message"] : nil
+        unless choice.is_a?(Hash)
+          raise APIError.new("No message in 200 response: #{snippet(msg)}", transient: true)
+        end
         usage = msg["usage"] || {}
         reasoning = choice["reasoning"]
 
@@ -178,6 +196,12 @@ module Ezclaw
           id: msg["id"],
           reasoning_chars: reasoning.is_a?(String) ? reasoning.length : nil
         }
+      end
+
+      def snippet(body)
+        text = body.is_a?(String) ? body : JSON.generate(body)
+        text = text.inspect if text.strip.empty?
+        text[0, 500]
       end
     end
   end

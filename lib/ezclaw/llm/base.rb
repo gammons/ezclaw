@@ -8,15 +8,19 @@ module Ezclaw
     class APIError < StandardError
       attr_reader :status
 
-      def initialize(message, status: nil)
+      def initialize(message, status: nil, transient: nil)
         super(message)
         @status = status
+        @transient = transient
       end
 
       # Transient = worth retrying. Upstream rate-limits (429) and server
       # errors (5xx) clear on their own; other 4xx are caller bugs and must
-      # fail fast.
+      # fail fast. An explicit transient: overrides the status check (e.g. a
+      # 200 whose body is blank or has no message).
       def transient?
+        return @transient unless @transient.nil?
+
         status == 429 || (status.is_a?(Integer) && status >= 500 && status < 600)
       end
     end
