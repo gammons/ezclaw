@@ -58,6 +58,14 @@ module Ezclaw
 
       @web_client = Slack::Web::Client.new(token: ENV.fetch("SLACK_BOT_TOKEN"))
       @app_token = ENV.fetch("SLACK_APP_TOKEN")
+
+      # Optional slack.max_concurrent caps how many messages are processed at
+      # once; the rest wait for a slot. Unset = unbounded (previous behavior).
+      @max_concurrent = Integer(config.slack["max_concurrent"]) if config.slack["max_concurrent"]
+      if @max_concurrent
+        @slots = Queue.new
+        @max_concurrent.times { |i| @slots << i }
+      end
     end
 
     def start
@@ -300,26 +308,32 @@ module Ezclaw
         # Status callback for assistant thread status indicator
         status_cb = ->(status) { set_thread_status(channel_id, thread_ts, status) }
 
-        history = fetch_thread_history(channel_id, thread_ts, message_ts)
-        images = img_files.map { |f| download_image(f) }.compact
-
         begin
-          result = SlackContext.with(
-            channel: channel_id, thread_ts: thread_ts, message_ts: message_ts,
-            user: event["user"], is_dm: is_dm
-          ) do
-            @processor.process(
-              user_message: clean_text,
-              conversation_history: history,
-              images: images,
-              source: "slack",
-              on_status: status_cb
-            )
+          result = with_processing_slot(channel_id, thread_ts) do
+            history = fetch_thread_history(channel_id, thread_ts, message_ts)
+            images = img_files.map { |f| download_image(f) }.compact
+
+            SlackContext.with(
+              channel: channel_id, thread_ts: thread_ts, message_ts: message_ts,
+              user: event["user"], is_dm: is_dm
+            ) do
+              @processor.process(
+                user_message: clean_text,
+                conversation_history: history,
+                images: images,
+                source: "slack",
+                on_status: status_cb
+              )
+            end
           end
 
           remove_reaction("eyes", channel_id, message_ts)
 
           formatted = SlackFormatter.markdown_to_mrkdwn(result[:content])
+          if formatted.to_s.strip.empty?
+            @logger.warn("slack", "Processor returned blank text; posting fallback instead")
+            formatted = MessageProcessor::EMPTY_ANSWER_FALLBACK
+          end
           @web_client.chat_postMessage(
             channel: channel_id,
             text: formatted,
@@ -327,6 +341,7 @@ module Ezclaw
           )
         rescue => e
           @logger.error("slack", "Error processing message: #{e.class}: #{e.message}")
+          @logger.error("slack", "Backtrace: #{Array(e.backtrace).first(8).join(' | ')}")
           remove_reaction("eyes", channel_id, message_ts)
           set_thread_status(channel_id, thread_ts, nil)
           begin
@@ -339,6 +354,27 @@ module Ezclaw
             @logger.error("slack", "Could not send error message: #{e2.message}")
           end
         end
+      end
+    end
+
+    # Blocks until one of the slack.max_concurrent slots is free. History,
+    # images and tool output are all held per message, so this bounds memory
+    # rather than letting a burst of requests exhaust the pod.
+    def with_processing_slot(channel_id, thread_ts)
+      return yield unless @slots
+
+      slot = begin
+        @slots.pop(true)
+      rescue ThreadError
+        @logger.info("slack", "All #{@max_concurrent} processing slot(s) busy; queuing message")
+        set_thread_status(channel_id, thread_ts, "Queued — I'll start as soon as I finish another request…")
+        @slots.pop
+      end
+
+      begin
+        yield
+      ensure
+        @slots << slot
       end
     end
 

@@ -123,16 +123,16 @@ class TestSlackListener < Minitest::Test
   BOT_USER_ID = "U0BOTID"
   CHANNEL_ID = "C0CHAN"
 
-  def build_channel_listener
+  def build_channel_listener(max_concurrent: nil)
+    slack = {
+      "channels" => [
+        { "id" => "C0CHAN", "name" => "test", "require_mention" => true }
+      ],
+      "dm_policy" => "open"
+    }
+    slack["max_concurrent"] = max_concurrent if max_concurrent
+    @config.define_singleton_method(:slack) { slack }
     listener = build_listener
-    def @config.slack
-      {
-        "channels" => [
-          { "id" => "C0CHAN", "name" => "test", "require_mention" => true }
-        ],
-        "dm_policy" => "open"
-      }
-    end
     listener.instance_variable_set(:@bot_user_id, BOT_USER_ID)
     # Stub processor so the background Thread.new in handle_event has something
     # benign to call. The log line we assert on is emitted synchronously
@@ -433,5 +433,103 @@ class TestSlackListener < Minitest::Test
         user: "U0HUMAN", is_dm: false },
       ctx
     )
+  end
+
+  # --- error reporting and reply safety ---
+
+  def recording_web_client(listener)
+    calls = Queue.new
+    web = Object.new
+    web.define_singleton_method(:method_missing) { |name, *_args, **kw| calls << [name, kw]; nil }
+    web.define_singleton_method(:respond_to_missing?) { |*| true }
+    listener.instance_variable_set(:@web_client, web)
+    calls
+  end
+
+  def wait_for_call(calls, name)
+    Timeout.timeout(3) do
+      loop do
+        call = calls.pop
+        return call[1] if call[0] == name
+      end
+    end
+  end
+
+  # "Error processing message: NoMethodError: undefined method '[]' for nil"
+  # alone was not enough to find the failing line in production.
+  def test_processing_error_logs_backtrace
+    listener = build_channel_listener
+    calls = recording_web_client(listener)
+    processor = Object.new
+    processor.define_singleton_method(:process) { |**| nil[:boom] }
+    listener.instance_variable_set(:@processor, processor)
+
+    listener.send(:handle_event, channel_app_mention_event)
+    wait_for_call(calls, :chat_postMessage)
+
+    assert_match(/Error processing message: NoMethodError/, @output.string)
+    assert_match(/Backtrace: .*test_slack_listener\.rb:\d+/, @output.string)
+  end
+
+  # Slack rejects blank text with no_text, which surfaced as a generic error.
+  def test_blank_result_is_never_posted
+    listener = build_channel_listener
+    calls = recording_web_client(listener)
+
+    listener.send(:handle_event, channel_app_mention_event)
+    posted = wait_for_call(calls, :chat_postMessage)
+
+    refute_empty posted[:text].to_s.strip
+    refute_match(/Error processing message/, @output.string)
+  end
+
+  # Unbounded per-message threads OOM-killed Scout when a user fired off ~8
+  # report requests in a few minutes.
+  def test_max_concurrent_queues_messages_beyond_the_cap
+    listener = build_channel_listener(max_concurrent: 1)
+    calls = recording_web_client(listener)
+    started = Queue.new
+    gate = Queue.new
+    processor = Object.new
+    processor.define_singleton_method(:process) do |user_message:, **|
+      started << user_message
+      gate.pop
+      { content: "done" }
+    end
+    listener.instance_variable_set(:@processor, processor)
+
+    listener.send(:handle_event, channel_app_mention_event.merge("ts" => "1.1", "text" => "<@#{BOT_USER_ID}> first"))
+    Timeout.timeout(3) { assert_equal "first", started.pop }
+    listener.send(:handle_event, channel_app_mention_event.merge("ts" => "2.2", "text" => "<@#{BOT_USER_ID}> second"))
+
+    status = wait_for_call(calls, :assistant_threads_setStatus)
+    status = wait_for_call(calls, :assistant_threads_setStatus) until status[:status].to_s.start_with?("Queued")
+    assert_equal "2.2", status[:thread_ts]
+    sleep 0.2
+    assert started.empty?, "second message must wait for a free slot"
+
+    gate << :go
+    Timeout.timeout(3) { assert_equal "second", started.pop }
+    gate << :go
+  end
+
+  def test_no_cap_when_max_concurrent_unset
+    listener = build_channel_listener
+    recording_web_client(listener)
+    started = Queue.new
+    gate = Queue.new
+    processor = Object.new
+    processor.define_singleton_method(:process) do |user_message:, **|
+      started << user_message
+      gate.pop
+      { content: "done" }
+    end
+    listener.instance_variable_set(:@processor, processor)
+
+    listener.send(:handle_event, channel_app_mention_event.merge("ts" => "1.1", "text" => "<@#{BOT_USER_ID}> first"))
+    listener.send(:handle_event, channel_app_mention_event.merge("ts" => "2.2", "text" => "<@#{BOT_USER_ID}> second"))
+
+    Timeout.timeout(3) { 2.times { started.pop } }
+    2.times { gate << :go }
   end
 end

@@ -53,3 +53,35 @@ class TestBotShutdown < Minitest::Test
     end
   end
 end
+
+class TestBotLLMConfig < Minitest::Test
+  FIXTURE = File.expand_path("../fixtures/bot", __dir__)
+
+  def setup
+    @prev_key = ENV["OPENROUTER_API_KEY"]
+    ENV["OPENROUTER_API_KEY"] = "test-key"
+    @tmp = Dir.mktmpdir
+    @bot_dir = File.join(@tmp, "bot")
+    FileUtils.cp_r(FIXTURE, @bot_dir)
+    # Loading the fixture tools here would define FixtureGreet first, and
+    # ToolRegistry#load_directory only registers newly defined classes, which
+    # breaks TestToolRegistry#test_load_from_directory when it runs later.
+    FileUtils.rm_rf(File.join(@bot_dir, "tools"))
+  end
+
+  def teardown
+    ENV["OPENROUTER_API_KEY"] = @prev_key
+    FileUtils.remove_entry(@tmp)
+  end
+
+  def build_bot(llm_extra)
+    path = File.join(@bot_dir, "config.yaml")
+    File.write(path, File.read(path).sub("max_tokens: 1024", "max_tokens: 1024\n#{llm_extra}"))
+    Ezclaw::Bot.new(bot_dir: @bot_dir, data_dir: File.join(@tmp, "data"))
+  end
+
+  def test_openrouter_reasoning_max_tokens_comes_from_config
+    bot = build_bot("  reasoning_max_tokens: 512")
+    assert_equal 512, bot.instance_variable_get(:@llm).instance_variable_get(:@reasoning_max_tokens)
+  end
+end

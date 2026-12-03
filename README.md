@@ -74,6 +74,9 @@ slack:
       name: general
       require_mention: true
   dm_policy: open
+  # max_concurrent: 3            # Process at most N messages at once; extras
+                                 # wait (shown as "Queued" in the thread).
+                                 # Omit for no limit.
 
 llm:
   provider: openrouter           # "openrouter", "anthropic", or "custom"
@@ -86,6 +89,10 @@ llm:
   # timeout_seconds: 120         # HTTP read timeout for a single LLM response.
                                  # Raise it if long generations (e.g. a full
                                  # memory rewrite) hit Net::ReadTimeout.
+  # reasoning_max_tokens: 8192   # OpenRouter only: caps reasoning tokens
+                                 # (must be < max_tokens). Reasoning shares
+                                 # max_tokens with the answer, so without a cap
+                                 # a long think can leave no room for text.
   # For custom providers:
   # base_url: https://api.example.com/v1/chat/completions
   # format: openai               # "openai" or "anthropic"

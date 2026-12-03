@@ -59,7 +59,8 @@ module Ezclaw
           model: llm_config["model"],
           max_tokens: llm_config.fetch("max_tokens", 4096),
           api_key_env: llm_config.fetch("api_key_env", "OPENROUTER_API_KEY"),
-          timeout_seconds: llm_config.fetch("timeout_seconds", 120)
+          timeout_seconds: llm_config.fetch("timeout_seconds", 120),
+          reasoning_max_tokens: llm_config["reasoning_max_tokens"]
         )
       when "anthropic"
         LLM::Anthropic.new(
